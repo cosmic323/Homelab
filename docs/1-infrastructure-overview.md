@@ -2,22 +2,15 @@
 
 ## Server
 
-| Property | Value |
+| ----- | ----- |
 |---|---|
 | Hostname | `homelab` |
 | Operating System | Ubuntu Server 24.04.5 LTS |
-| LAN Address | `192.168.1.64` |
+| LAN Address | `192.168.1.160` |
 | Processor | Intel Core i5-8350U |
 | Memory | 8 GB |
 | Internal Storage | 256 GB NVMe SSD |
 | External Storage | 1 TB HDD |
-
-## Network Environment
-
-| Property | Value |
-|---|---|
-| Network | `192.168.1.0/24` |
-| Gateway | `192.168.1.254` |
 
 ### Remote Administration
 
@@ -29,8 +22,23 @@
 Connect to the server remotely using:
 
 ```bash
-ssh cloud@192.168.1.64
+ssh cloud@192.168.1.160
 ```
+
+## Network Environment
+
+| ----- | ----- |
+|---|---|
+| Network | `192.168.1.0/24` |
+| Gateway | `192.168.1.254` |
+| Address Assignment | DHCP |
+| Primary Connection | Wi-Fi|
+
+| ----- | ----- |
+|---|---|
+| wlp3s0 | Intel wireless network adapter |
+| enp0s31f6 | Ethernet network adapter |
+| Address Assignment | Docker bridge network |
 
 ## Storage Configuration
 
@@ -61,17 +69,3 @@ ssh cloud@192.168.1.64
 | Filesystem | ext4 |
 | Label | `HOMELAB` |
 | Mount Point | `/srv/media` |
-
-
-## Maintenance
-
-This document should be updated whenever a significant change affects the infrastructure, including:
-
-- Hardware changes or replacements.
-- Operating system changes.
-- Network configuration changes.
-- Storage configuration changes.
-- Changes to machine responsibilities.
-- Addition or removal of systems.
-
-*All information should reflect the actual state of the environment.*
