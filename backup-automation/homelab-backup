@@ -151,19 +151,32 @@ def start(app):
         time.sleep(3)
     raise Fail(f"{app} did not come back")
 
-def recover_one(app):
+def read_journal(app):
+    """Validate the whole entry before anything is started or cleared."""
     try:
         entry = json.loads(journal(app).read_text())
-        assert entry["app"] == app and type(entry["was_running"]) is bool
+        if (entry["app"] != app or type(entry["was_running"]) is not bool
+                or type(entry["time"]) not in (int, float)):
+            raise ValueError("bad field")
         age = time.time() - entry["time"]
+        control = entry["control"]
     except Exception as e:
         raise Fail(f"unreadable journal for {app}; not acting ({e})")
-    if entry.get("control") != APPS[app]["control"]:
-        raise Fail(f"journal for {app} used a different control method; not acting")
-    if entry["was_running"] and not is_up(app):
-        if not -300 <= age <= STALE_SECONDS:
-            raise Fail(f"stale journal for {app}; check it, then clear-journal {app}")
-        start(app)
+    if control != APPS[app]["control"] or control not in ("systemd", "compose"):
+        raise Fail(f"journal for {app} has a different or invalid control method; not acting")
+    if not -300 <= age <= STALE_SECONDS:      # also rejects NaN
+        raise Fail(f"stale journal for {app}; check it, then clear-journal {app}")
+    return entry
+
+def recover_one(app):
+    entry = read_journal(app)
+    if entry["was_running"]:
+        if not is_up(app):
+            start(app)
+    else:
+        c = container(app)
+        if c and c["State"]["Status"] == "running":
+            raise Fail(f"{app} is running but was recorded as stopped; not clearing")
     clear(app)
     log(f"{app}: original state confirmed")
 
@@ -233,20 +246,54 @@ def check_source(app):
                        f"(if intended: accept-size {app})")
     return size
 
+CLEAN_EXIT = ("0", "143")       # normal exit, or ended by SIGTERM
+
+def show(unit, *props):
+    return tuple(unit_prop(unit, p) for p in props)
+
 def docker_started():
-    return unit_prop(DOCKERD, "ActiveEnterTimestampMonotonic")
+    return show(DOCKERD, "ActiveEnterTimestampMonotonic", "MainPID", "NRestarts")
 
 def snapshot(app):
+    """Everything that must be identical before and after archiving."""
     c = container(app)
+    if c:
+        s = c["State"]
+        c = (c["Id"], s["Status"], s["StartedAt"], s.get("FinishedAt"), c.get("RestartCount"))
     return (docker_started(),
-            unit_prop(f"{app}.service", "InactiveExitTimestampMonotonic"),
-            unit_prop(f"{app}.service", "ActiveState"),
-            None if c is None else (c["Id"], c["State"]["Status"], c["State"]["StartedAt"]))
+            show(f"{app}.service", "ActiveState", "UnitFileState", "MainPID", "Job",
+                 "NRestarts", "InactiveExitTimestampMonotonic"), c)
 
-def events(app, since, event, fmt):
-    return cmd(DOCKER, "events", "--since", f"{since:.3f}", "--until", f"{time.time():.3f}",
-               "--filter", f"label=com.docker.compose.project={app}",
-               "--filter", f"event={event}", "--format", fmt).split()
+def events(app, since, *kinds):
+    """List of (action, exit code). Docker keeps only a limited event history."""
+    args = [DOCKER, "events", "--since", f"{since:.3f}", "--until", f"{time.time():.3f}",
+            "--filter", f"label=com.docker.compose.project={app}"]
+    for kind in kinds:
+        args += ["--filter", f"event={kind}"]
+    out = cmd(*args, "--format", '{{.Action}} {{index .Actor.Attributes "exitCode"}}')
+    return [(line.split() + [""])[:2] for line in out.splitlines() if line.strip()]
+
+def verify_stopped(app, since, was_running):
+    """Positive proof of a clean stop; anything unexpected rejects the archive."""
+    codes = [code for _, code in events(app, since, "die")]
+    if any(code not in CLEAN_EXIT for code in codes):
+        raise Fail(f"unclean exit {codes}; not archiving")
+    if was_running and not codes:
+        raise Fail("no exit event seen, so a clean stop is unproven")
+    c = container(app)
+    if APPS[app]["control"] == "systemd":
+        active, job, pid = show(f"{app}.service", "ActiveState", "Job", "MainPID")
+        if active != "inactive" or job or pid != "0" or c is not None:
+            raise Fail(f"not fully stopped: unit={active} job={job!r} pid={pid} "
+                       f"container={'present' if c else 'absent'}")
+    else:
+        s = c["State"] if c else {}
+        if (s.get("Status") not in ("exited", "created") or s.get("Running")
+                or s.get("Restarting") or s.get("OOMKilled") or s.get("ExitCode") == 137
+                or (was_running and str(s.get("ExitCode")) not in CLEAN_EXIT)):
+            raise Fail(f"container not cleanly stopped: {s.get('Status')} {s.get('ExitCode')}")
+    if events(app, since, "create", "start", "restart"):
+        raise Fail("container was created or started after the stop")
 
 def make_archive(app, out, stopped_at, before):
     stage_meta = out.parent / "manifest.json"
@@ -255,8 +302,9 @@ def make_archive(app, out, stopped_at, before):
     cmd("tar", "--create", "--gzip", "--numeric-owner", "--acls", "--xattrs",
         "--file", out, "-C", out.parent, "manifest.json", "-C", "/", *rel, timeout=3600)
     stage_meta.unlink()
-    if snapshot(app) != before["snap"] or events(app, stopped_at, "start", "{{.ID}}"):
-        raise Fail("something started during the archive; archive rejected")
+    if (snapshot(app) != before["snap"]
+            or events(app, stopped_at, "create", "start", "restart")):
+        raise Fail("service or container changed during the archive; archive rejected")
 
 def check_databases(archive, app):
     data = str((PROJECTS / app / APPS[app]["data"]).relative_to("/"))
@@ -319,18 +367,34 @@ def promote(staged, digest, app):
         raise Fail("drive changed during copy")
     return final
 
+def verified(path):
+    """True only if the sidecar names this file and the hash still matches."""
+    try:
+        parts = Path(f"{path}.sha256").read_text().split()
+        return (len(parts) == 2 and parts[1] == path.name
+                and not path.is_symlink() and sha256(path) == parts[0])
+    except (OSError, UnicodeError):
+        return False
+
 def prune(app, newest):
+    """Keep exactly KEEP verified archives including newest; return suspect names.
+
+    Only verified archives are ever deleted. Suspect ones are left untouched
+    and do not count toward KEEP.
+    """
     pattern = re.compile(rf"{re.escape(app)}-\d{{8}}T\d{{6}}Z\.tar\.gz")
-    good = sorted((p for p in Path(app).iterdir()
-                   if pattern.fullmatch(p.name) and Path(f"{p}.sha256").is_file()),
-                  key=lambda p: p.name, reverse=True)
-    keep = {newest.name} | {p.name for p in good[:KEEP]}
-    if len(keep) > KEEP:          # clock went backwards: delete nothing
-        return
-    for p in good:
-        if p.name not in keep:
-            p.unlink()
-            Path(f"{p}.sha256").unlink()
+    names = sorted((p for p in Path(app).iterdir() if pattern.fullmatch(p.name)),
+                   key=lambda p: p.name, reverse=True)
+    good = [p for p in names if verified(p)]
+    suspect = [p.name for p in names if p not in good]
+    if newest.name not in [p.name for p in good]:
+        raise Fail("new archive failed re-verification; nothing pruned")
+    if good[0].name != newest.name:
+        raise Fail("an older archive has a later timestamp (clock problem); nothing pruned")
+    for p in good[KEEP:]:
+        p.unlink()
+        Path(f"{p}.sha256").unlink()
+    return suspect
 
 # ---- main run ----
 def backup(app):
@@ -358,12 +422,7 @@ def backup(app):
         stopped_at = time.time()
         if original == "running":
             stop(app)
-        if "137" in events(app, stopped_at, "die", '{{index .Actor.Attributes "exitCode"}}'):
-            raise Fail("container was force-killed; not archiving")
-        c = container(app)
-        if c and (c["State"]["Status"] == "running" or c["State"].get("ExitCode") == 137
-                  and original == "running"):
-            raise Fail("container not cleanly stopped")
+        verify_stopped(app, stopped_at, original == "running")
         snap = snapshot(app)
         if snap[0] != dockerd:
             raise Fail("Docker restarted while stopping")
@@ -380,9 +439,11 @@ def backup(app):
     final = promote(staged, digest, app)
     (STATE / "baseline").mkdir(exist_ok=True)
     write_json(STATE / "baseline" / f"{app}.json", dict(size=size))
-    prune(app, final)
     shutil.rmtree(staging)
-    log(f"{app}: OK {final.name}")
+    suspect = prune(app, final)
+    log(f"{app}: saved {final.name}")
+    if suspect:
+        raise Fail(f"unverifiable archives left in place, please check: {suspect}")
 
 def lock(wait):
     f = open(LOCK, "w")                      # not inherited by child processes
@@ -414,9 +475,12 @@ def main(argv):
         if "--stop-post" in argv and cmd("systemctl", "is-system-running",
                                          check=False) == "stopping":
             return 0                         # the boot unit will handle it
-        held = lock(600)
-        return 1 if recover_all() else 0
-    held = lock(0)
+        with lock(600):
+            return 1 if recover_all() else 0
+    with lock(0):
+        return locked_action(action, argv)
+
+def locked_action(action, argv):
     if action == "clear-journal" and len(argv) == 2 and argv[1] in APPS:
         clear(argv[1])
         return 0

@@ -14,11 +14,20 @@ The drive UUID is replaced with `REPLACE-WITH-HOMELAB-UUID` because this reposit
 - Do not manage these four services by hand during the backup window: recovery cannot tell your stop from its own. Enabled units also start at boot regardless of the journal.
 
 ## Test results
-13 logic tests passed here, with **fake** Docker, systemd and findmnt, and real tar, SQLite and files:
-normal run; stopped app stays stopped; recovery of an interrupted run, repeated; stale and corrupt journal; HDD absent; HDD absent during recovery (Compose-mode Navidrome); small source; emptied database; force-kill; Docker restart mid-archive; overlapping runs; retention of 14 with a corrupted copy; WAL database restored from an archive.
-`systemd-analyze verify` (systemd 255) reported nothing for the units.
+**Simulated:** 23 logic tests pass with fake Docker, systemd and findmnt, and real tar, SQLite and files. `systemd-analyze verify` (systemd 255, in a sandbox) reports nothing.
 
-**Not tested:** real Docker/Snap behavior, a real script kill, reboot or power loss mid-archive, shutdown detection, low disk space, a wrong-UUID drive, the Discord alert, and all four application restores.
+**On real hardware:** none.
+
+Untested: real exit codes and unit states after a stop, real Docker events, script kill, reboot or power loss mid-backup, shutdown detection, low disk space, wrong-UUID drive, Discord alert, and all four restores.
+
+## Stop verification and retention (v2)
+- A stop counts only with a die event of exit code 0 or 143, and a fully inactive unit (no job, no process, no container) or an exited container.
+- A unit left `failed` rejects the backup. This may happen with real units, so test it first.
+- Docker keeps a limited event history; the before/after snapshot is the second check.
+- Retention keeps exactly 14 checksum-verified archives including the new one. Unverifiable ones are never deleted, do not count, and raise an alert until you deal with them.
+- If a verified archive is dated later than the new one, nothing is pruned.
+- Every run re-hashes the stored archives, which adds HDD read time.
+- A stale journal is never cleared automatically, even if the app is running again. After a long power cut, check the app and run `clear-journal`.
 
 ## Assumptions to verify
 - Database files and tables: Kuma `kuma.db`/`user`, Navidrome `navidrome.db`/`user`, Jellyfin `data/jellyfin.db`/`Users`. A wrong name makes that app fail safely.

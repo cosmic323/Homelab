@@ -21,6 +21,8 @@ class T(unittest.TestCase):
         self.up = {a: True for a in m.APPS}
         self.drive, self.killed, self.restart_mid = True, False, False
         self.calls = []
+        self.state_after = "inactive"
+        self.exit_code, self.event_log = "0", []
         for a, c in m.APPS.items():
             data = m.PROJECTS / a / c["data"]
             (m.PROJECTS / a).mkdir(parents=True)
@@ -59,7 +61,10 @@ class T(unittest.TestCase):
                 unit, prop = a[2], a[4]
                 if unit == self.m.DOCKERD: return "2" if getattr(self, "restarted", False) else "1"
                 app = unit[:-8]
-                return {"ActiveState": "active" if self.up[app] else "inactive",
+                if prop == "Job": return ""
+                if prop == "MainPID": return "9" if self.up[app] else "0"
+                if prop == "NRestarts": return "0"
+                return {"ActiveState": "active" if self.up[app] else self.state_after,
                         "UnitFileState": "enabled", "InactiveExitTimestampMonotonic": "5"}[prop]
             app = a[-1][:-8]
             if a[1] == "stop": self.up[app] = False
@@ -73,7 +78,10 @@ class T(unittest.TestCase):
             return json.dumps([{"Id": app, "Image": "sha", "State": {"Status": "running" if self.up[app] else "exited",
                     "StartedAt": "t", "ExitCode": 0}}])
         if a[1] == "image": return json.dumps([{"Id": "sha", "RepoDigests": ["r@sha"]}])
-        if a[1] == "events": return "137" if self.killed and "event=die" in a else ""
+        if a[1] == "events":
+            if "event=die" in a:
+                return "die " + ("137" if self.killed else self.exit_code)
+            return "\n".join(self.event_log)
         if a[1] == "compose":
             app = Path(a[3]).name
             if a[4] == "config": return json.dumps({"services": {"s": {"image": "i:1", "environment": {"VERSION": "1"}}}})
@@ -157,11 +165,91 @@ class T(unittest.TestCase):
             self.m.main(["run"])
         held.close()
 
+    def test_stale_journal_with_running_app_is_kept(self):
+        self.entry("uptime-kuma", time=time.time() - 86400)
+        self.assertEqual(self.m.main(["recover"]), 1)
+        self.assertTrue(self.m.journal("uptime-kuma").exists())
+
+    def test_invalid_control_with_running_app_is_kept(self):
+        for bad in ("magic", "systemd", None):
+            self.entry("uptime-kuma", control=bad)
+            self.assertEqual(self.m.main(["recover"]), 1)
+            self.assertTrue(self.m.journal("uptime-kuma").exists())
+
+    def test_recorded_stopped_but_running_is_kept(self):
+        self.entry("minecraft", was_running=False)
+        self.assertEqual(self.m.main(["recover"]), 1)
+        self.assertTrue(self.m.journal("minecraft").exists())
+
+    def test_recovery_interrupted_before_clear(self):
+        self.entry("navidrome")
+        real = self.m.clear
+        def boom(app): raise OSError("power cut")
+        self.m.clear = boom
+        self.assertEqual(self.m.main(["recover"]), 1)
+        self.m.clear = real
+        self.assertEqual(self.m.main(["recover"]), 0)
+        self.assertFalse(self.m.journal("navidrome").exists())
+
+    def test_restart_event_rejects_archive(self):
+        self.event_log = ["start "]
+        self.assertEqual(self.m.main(["run"]), 1)
+        for a in self.m.APPS:
+            self.assertEqual(self.archives(a), []); self.assertTrue(self.up[a])
+
+    def test_unit_change_during_archive_rejects(self):
+        real = self.fake
+        def change(*a, **k):
+            out = real(*a, **k)
+            if str(a[0]) == "tar" and "--create" in a: self.state_after = "activating"
+            return out
+        self.m.cmd = change
+        self.assertEqual(self.m.main(["run"]), 1)
+        self.assertEqual(self.archives("minecraft"), [])
+
+    def test_failed_unit_or_bad_exit_rejects(self):
+        self.state_after = "failed"
+        self.assertEqual(self.m.main(["run"]), 1)
+        self.assertEqual(self.archives("jellyfin"), [])
+        self.state_after, self.exit_code = "inactive", "1"
+        self.up = {a: True for a in self.m.APPS}
+        self.assertEqual(self.m.main(["run"]), 1)
+        self.assertEqual(self.archives("uptime-kuma"), [])
+
+    def seed(self, app, count, year="2026"):
+        d = self.m.DEST / app; d.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i in range(count):
+            n = d / f"{app}-{year}01{i+1:02d}T000000Z.tar.gz"
+            n.write_bytes(f"old{i}".encode())
+            Path(f"{n}.sha256").write_text(f"{self.m.sha256(n)}  {n.name}\n")
+            out.append(n)
+        return out
+
+    def test_exactly_14_including_new(self):
+        self.seed("minecraft", 20, "2025")
+        self.assertEqual(self.m.main(["run"]), 0)
+        self.assertEqual(len(self.archives("minecraft")), 14)
+
+    def test_corrupt_or_missing_checksum_is_never_pruned(self):
+        old = self.seed("minecraft", 20, "2025")
+        old[0].write_bytes(b"bitrot")
+        Path(f"{old[1]}.sha256").unlink()
+        Path(f"{old[2]}.sha256").write_text("garbage")
+        self.assertEqual(self.m.main(["run"]), 1)          # alerts
+        self.assertTrue(all(p.exists() for p in old[:3]))
+        self.assertEqual(len(self.archives("minecraft")), 17)   # 14 verified + 3 suspect
+
+    def test_future_dated_archive_blocks_pruning(self):
+        self.seed("minecraft", 20, "2099")
+        self.assertEqual(self.m.main(["run"]), 1)
+        self.assertEqual(len(self.archives("minecraft")), 21)
+
     def test_retention_and_bad_copy(self):
         d = self.m.DEST / "minecraft"; d.mkdir(parents=True)
         for i in range(20):
             n = d / f"minecraft-202601{i+1:02d}T000000Z.tar.gz"
-            n.write_bytes(b"old"); Path(f"{n}.sha256").write_text("x")
+            n.write_bytes(b"old"); Path(f"{n}.sha256").write_text(f"{self.m.sha256(n)}  {n.name}\n")
         (d / "mine.tar.gz").write_bytes(b"keep")
         real_copy = self.m.shutil.copyfileobj
         self.m.shutil.copyfileobj = lambda s, t, n: t.write(b"corrupt")
@@ -170,7 +258,7 @@ class T(unittest.TestCase):
         self.m.shutil.copyfileobj = real_copy
         time.sleep(1.1)
         self.assertEqual(self.m.main(["run"]), 0)
-        self.assertEqual(len(self.archives("minecraft")), 15)   # 14 plus the foreign file
+        self.assertEqual(len(self.archives("minecraft")), 15)   # 14 verified plus the foreign file
         self.assertTrue((d / "mine.tar.gz").exists())
 
     def test_sqlite_wal_scratch_copy(self):
