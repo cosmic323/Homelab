@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly homelab backup
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 America/Los_Angeles
+# No catch-up run at boot, so a backup never races boot recovery.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

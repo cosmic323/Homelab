@@ -1,0 +1,18 @@
+[Unit]
+Description=Recover apps after an interrupted backup
+After=snap.docker.dockerd.service
+Wants=snap.docker.dockerd.service
+OnFailure=homelab-backup-alert.service
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/homelab-backup recover --boot
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=25min
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Homelab backup
+After=snap.docker.dockerd.service homelab-backup-recover.service
+Wants=snap.docker.dockerd.service
+OnFailure=homelab-backup-alert.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/homelab-backup run
+ExecStopPost=/usr/local/sbin/homelab-backup recover --stop-post
+TimeoutStartSec=3h
+TimeoutStopSec=25min
+UMask=0077

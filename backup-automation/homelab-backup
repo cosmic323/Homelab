@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Nightly homelab backup. REVIEW DRAFT: not yet tested on the server.
+
+Commands: run | recover [--boot|--stop-post] | check | accept-size APP | clear-journal APP
+"""
+import fcntl, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ---- configuration (edit here, then re-review) ----
+NAVIDROME_CONTROL = "systemd"   # "compose" only while navidrome.service is disabled
+UUID = "REPLACE-WITH-HOMELAB-UUID"
+MOUNT = Path("/mnt/homelab")
+DEST = MOUNT / "Backups/homelab"
+STATE = Path("/var/lib/homelab-backup")
+LOCK = Path("/run/lock/homelab-backup.lock")
+DOCKER = "/snap/bin/docker"
+DOCKERD = "snap.docker.dockerd.service"
+PROJECTS = Path("/home/cloud/docker")
+UNIT_DIR = Path("/etc/systemd/system")
+KEEP = 14
+MIN_RATIO = 0.5                 # reject a source under half the last accepted size
+FREE_MARGIN = 2 * 1024**3
+STALE_SECONDS = 12 * 3600
+START_TIMEOUT, SETTLE = 240, 15
+SYSTEM_FILES = ["/etc/fstab", "/etc/systemd/system/wifi-powersave-off.service",
+                "/usr/local/sbin/homelab-backup"] + [
+                f"/etc/systemd/system/homelab-backup{s}" for s in
+                (".service", ".timer", "-recover.service", "-alert.service")]
+
+# required: (path inside data dir, sqlite table that must have rows, or None)
+# Database names and tables are ASSUMPTIONS until `check` passes on the server.
+APPS = {
+ "uptime-kuma": dict(data="data", control="compose", drive=False,
+                     required=[("kuma.db", "user")]),
+ "navidrome":   dict(data="data", control=NAVIDROME_CONTROL, drive=True,
+                     required=[("navidrome.db", "user")]),
+ "minecraft":   dict(data="data", control="systemd", drive=False,
+                     required=[("worlds/OurWorld/level.dat", None),
+                               ("server.properties", None)]),
+ "jellyfin":    dict(data="config", control="systemd", drive=True,
+                     required=[("data/jellyfin.db", "Users")]),
+}
+
+class Fail(Exception):
+    pass
+
+def log(msg):
+    print(msg, flush=True)
+
+def cmd(*args, check=True, timeout=300):
+    p = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode:
+        raise Fail(f"{' '.join(map(str, args))}: {p.stderr.strip() or p.returncode}")
+    return p.stdout.strip()
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def write_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    fsync_dir(path.parent)
+
+def journal(app):
+    return STATE / "journal" / f"{app}.json"
+
+def clear(app):
+    journal(app).unlink(missing_ok=True)
+    fsync_dir(journal(app).parent)
+
+# ---- service state ----
+def container(app):
+    """None if absent; raise if Docker itself cannot be queried."""
+    names = cmd(DOCKER, "ps", "-a", "--filter", f"name=^/{app}$", "--format", "{{.Names}}")
+    if app not in names.split():
+        return None
+    return json.loads(cmd(DOCKER, "inspect", app))[0]
+
+def unit_prop(unit, prop):
+    return cmd("systemctl", "show", unit, "-p", prop, "--value")
+
+def state(app):
+    """'running', 'stopped', or raise on anything unexpected."""
+    c = container(app)
+    status = c["State"]["Status"] if c else None
+    unit = f"{app}.service"
+    if APPS[app]["control"] == "systemd":
+        active = unit_prop(unit, "ActiveState")
+        enabled = unit_prop(unit, "UnitFileState")
+        if enabled != "enabled":
+            raise Fail(f"{unit} is '{enabled}', expected enabled")
+        if active == "active" and status == "running":
+            return "running"
+        if active == "inactive" and c is None:
+            return "stopped"
+        raise Fail(f"mismatch: unit={active} container={status}")
+    if (UNIT_DIR / unit).exists():
+        active, enabled = unit_prop(unit, "ActiveState"), unit_prop(unit, "UnitFileState")
+        if active != "inactive" or enabled != "disabled":
+            raise Fail(f"Compose-managed but {unit} is {enabled}/{active}")
+    if status == "running":
+        return "running"
+    if status in ("exited", "created"):
+        return "stopped"
+    raise Fail(f"unexpected container status: {status}")
+
+def stop(app):
+    if APPS[app]["control"] == "systemd":
+        cmd("systemctl", "stop", f"{app}.service", timeout=240)
+    else:
+        cmd(DOCKER, "compose", "--project-directory", PROJECTS / app, "stop", "-t", "90")
+
+def drive_ok():
+    got = cmd("findmnt", "--kernel", "-rn", "--mountpoint", MOUNT, "-o", "UUID", check=False)
+    return got == UUID
+
+def is_up(app):
+    c = container(app)
+    if not c or c["State"]["Status"] != "running":
+        return False
+    if c["State"].get("Health", {}).get("Status", "healthy") != "healthy":
+        return False
+    return (APPS[app]["control"] != "systemd"
+            or unit_prop(f"{app}.service", "ActiveState") == "active")
+
+def start(app):
+    """Idempotent. Returns only after the app has stayed up for SETTLE seconds."""
+    if APPS[app]["control"] == "systemd":
+        # The unit runs its own drive check, as its own user.
+        cmd("systemctl", "reset-failed", f"{app}.service", check=False)
+        cmd("systemctl", "start", "--no-block", f"{app}.service")
+    else:
+        if APPS[app]["drive"] and not (drive_ok() and (MOUNT / "Music").is_dir()):
+            raise Fail("HDD or Music folder unavailable; not starting")
+        cmd(DOCKER, "compose", "--project-directory", PROJECTS / app, "start")
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        if is_up(app):
+            time.sleep(SETTLE)
+            if is_up(app):
+                return
+        time.sleep(3)
+    raise Fail(f"{app} did not come back")
+
+def recover_one(app):
+    try:
+        entry = json.loads(journal(app).read_text())
+        assert entry["app"] == app and type(entry["was_running"]) is bool
+        age = time.time() - entry["time"]
+    except Exception as e:
+        raise Fail(f"unreadable journal for {app}; not acting ({e})")
+    if entry.get("control") != APPS[app]["control"]:
+        raise Fail(f"journal for {app} used a different control method; not acting")
+    if entry["was_running"] and not is_up(app):
+        if not -300 <= age <= STALE_SECONDS:
+            raise Fail(f"stale journal for {app}; check it, then clear-journal {app}")
+        start(app)
+    clear(app)
+    log(f"{app}: original state confirmed")
+
+def recover_all():
+    bad = []
+    for app in APPS:
+        if journal(app).exists():
+            try:
+                recover_one(app)
+            except Exception as e:
+                log(f"RECOVERY FAILED {app}: {e}")
+                bad.append(app)
+    return bad
+
+# ---- archive and verification ----
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+def tree_size(path):
+    return sum(p.lstat().st_size for p in path.rglob("*") if p.is_file() and not p.is_symlink())
+
+def sources(app):
+    base = PROJECTS / app
+    files = [base / APPS[app]["data"]]
+    for pattern in ("compose.yaml", "compose.yml", ".env", "*.sh"):
+        files += sorted(base.glob(pattern))
+    unit = UNIT_DIR / f"{app}.service"
+    if unit.exists():
+        files.append(unit)
+        for found in re.findall(r"^Exec\w+=[-@+!]*(\S+)", unit.read_text(), re.M):
+            p = Path(found)
+            if found.startswith(("/home/", "/usr/local/", "/opt/")) and p.is_file():
+                files.append(p)
+    files += [Path(f) for f in SYSTEM_FILES if Path(f).exists()]
+    return sorted({p for p in files if p.exists()})
+
+def metadata(app):
+    # Read from the Compose file, so it works while the app is stopped.
+    conf = json.loads(cmd(DOCKER, "compose", "--project-directory", PROJECTS / app,
+                          "config", "--format", "json"))
+    service = next(iter(conf["services"].values()))
+    ref, env = service["image"], service.get("environment") or {}
+    c = container(app)
+    if c:     # the image the container really uses
+        ref = c["Image"]
+    image = json.loads(cmd(DOCKER, "image", "inspect", ref))[0]
+    return dict(app=app, image=service["image"], image_id=image["Id"], digests=image.get("RepoDigests"),
+                minecraft_version=env.get("VERSION"),  # pinned value from Compose
+                created=datetime.now(timezone.utc).isoformat())
+
+def check_source(app):
+    data = PROJECTS / app / APPS[app]["data"]
+    for rel, table in APPS[app]["required"]:
+        f = data / rel
+        if not f.is_file() or f.stat().st_size == 0:
+            raise Fail(f"required file missing or empty: {f}")
+    size = tree_size(data)
+    base = STATE / "baseline" / f"{app}.json"
+    if base.exists():
+        last = json.loads(base.read_text())["size"]
+        if size < last * MIN_RATIO:
+            raise Fail(f"source suspiciously small: {size} vs {last} bytes "
+                       f"(if intended: accept-size {app})")
+    return size
+
+def docker_started():
+    return unit_prop(DOCKERD, "ActiveEnterTimestampMonotonic")
+
+def snapshot(app):
+    c = container(app)
+    return (docker_started(),
+            unit_prop(f"{app}.service", "InactiveExitTimestampMonotonic"),
+            unit_prop(f"{app}.service", "ActiveState"),
+            None if c is None else (c["Id"], c["State"]["Status"], c["State"]["StartedAt"]))
+
+def events(app, since, event, fmt):
+    return cmd(DOCKER, "events", "--since", f"{since:.3f}", "--until", f"{time.time():.3f}",
+               "--filter", f"label=com.docker.compose.project={app}",
+               "--filter", f"event={event}", "--format", fmt).split()
+
+def make_archive(app, out, stopped_at, before):
+    stage_meta = out.parent / "manifest.json"
+    stage_meta.write_text(json.dumps(before["meta"], indent=2))
+    rel = [str(p.relative_to("/")) for p in sources(app)]
+    cmd("tar", "--create", "--gzip", "--numeric-owner", "--acls", "--xattrs",
+        "--file", out, "-C", out.parent, "manifest.json", "-C", "/", *rel, timeout=3600)
+    stage_meta.unlink()
+    if snapshot(app) != before["snap"] or events(app, stopped_at, "start", "{{.ID}}"):
+        raise Fail("something started during the archive; archive rejected")
+
+def check_databases(archive, app):
+    data = str((PROJECTS / app / APPS[app]["data"]).relative_to("/"))
+    with tempfile.TemporaryDirectory(dir=STATE / "staging") as scratch:
+        cmd("tar", "-xzf", archive, "-C", scratch, data, timeout=3600)
+        root = Path(scratch) / data
+        for db in [p for p in root.rglob("*.db") if p.is_file() and not p.is_symlink()]:
+            con = sqlite3.connect(db)
+            try:
+                result = con.execute("PRAGMA integrity_check").fetchone()[0]
+            except sqlite3.Error as e:
+                raise Fail(f"cannot check {db.name}: {e}")
+            finally:
+                con.close()
+            if result != "ok":
+                raise Fail(f"integrity check failed: {db.name}")
+        for rel, table in APPS[app]["required"]:
+            if table:
+                con = sqlite3.connect(root / rel)
+                try:
+                    if con.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] == 0:
+                        raise Fail(f"{rel}: table {table} is empty (app may have been reset)")
+                except sqlite3.Error as e:
+                    raise Fail(f"{rel}: cannot read table {table}: {e}")
+                finally:
+                    con.close()
+
+# ---- destination and retention ----
+def open_destination():
+    if not drive_ok():
+        raise Fail("HOMELAB drive is not mounted; refusing to write")
+    DEST.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chdir(DEST)   # every later write is relative to this directory
+    if not drive_ok() or os.stat(".").st_dev != os.stat(MOUNT).st_dev:
+        raise Fail("destination is not on the HOMELAB drive")
+
+def promote(staged, digest, app):
+    """Copy, read back, then publish under a name that is never overwritten."""
+    folder = Path(app)
+    folder.mkdir(exist_ok=True, mode=0o700)
+    final = folder / staged.name
+    part = folder / (staged.name + ".partial")
+    with open(staged, "rb") as src, open(part, "xb") as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+        dst.flush()
+        os.fsync(dst.fileno())
+        os.posix_fadvise(dst.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    if sha256(part) != digest:
+        part.unlink()
+        raise Fail("HDD copy does not match the staged archive")
+    cmd("tar", "-tzf", part, timeout=3600)
+    os.link(part, final)          # fails if the name already exists
+    part.unlink()
+    with open(f"{final}.sha256", "x") as f:
+        f.write(f"{digest}  {final.name}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    fsync_dir(folder)
+    if not drive_ok():
+        raise Fail("drive changed during copy")
+    return final
+
+def prune(app, newest):
+    pattern = re.compile(rf"{re.escape(app)}-\d{{8}}T\d{{6}}Z\.tar\.gz")
+    good = sorted((p for p in Path(app).iterdir()
+                   if pattern.fullmatch(p.name) and Path(f"{p}.sha256").is_file()),
+                  key=lambda p: p.name, reverse=True)
+    keep = {newest.name} | {p.name for p in good[:KEEP]}
+    if len(keep) > KEEP:          # clock went backwards: delete nothing
+        return
+    for p in good:
+        if p.name not in keep:
+            p.unlink()
+            Path(f"{p}.sha256").unlink()
+
+# ---- main run ----
+def backup(app):
+    if journal(app).exists():
+        raise Fail("unresolved journal entry; skipping")
+    open_destination()                       # checked before any app is stopped
+    for stale in Path(".").glob(f"{app}/*.partial"):
+        stale.unlink()
+    original = state(app)
+    size = check_source(app)
+    staging = STATE / "staging" / app
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True, mode=0o700)
+    for where in (STATE, DEST):
+        if shutil.disk_usage(where).free < size * 3 + FREE_MARGIN:
+            raise Fail(f"not enough free space on {where}")
+    meta = metadata(app)
+    name = f"{app}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.tar.gz"
+    staged = staging / name
+    write_json(journal(app), dict(app=app, was_running=original == "running",
+                                  control=APPS[app]["control"], time=time.time()))
+    error = None
+    try:
+        dockerd = docker_started()
+        stopped_at = time.time()
+        if original == "running":
+            stop(app)
+        if "137" in events(app, stopped_at, "die", '{{index .Actor.Attributes "exitCode"}}'):
+            raise Fail("container was force-killed; not archiving")
+        c = container(app)
+        if c and (c["State"]["Status"] == "running" or c["State"].get("ExitCode") == 137
+                  and original == "running"):
+            raise Fail("container not cleanly stopped")
+        snap = snapshot(app)
+        if snap[0] != dockerd:
+            raise Fail("Docker restarted while stopping")
+        make_archive(app, staged, stopped_at, dict(meta=meta, snap=snap))
+    except Exception as e:
+        error = e
+    recover_one(app)                         # restart before the slow checks
+    if error:
+        raise error
+    cmd("tar", "-tzf", staged, timeout=3600)
+    digest = sha256(staged)
+    check_databases(staged, app)
+    open_destination()
+    final = promote(staged, digest, app)
+    (STATE / "baseline").mkdir(exist_ok=True)
+    write_json(STATE / "baseline" / f"{app}.json", dict(size=size))
+    prune(app, final)
+    shutil.rmtree(staging)
+    log(f"{app}: OK {final.name}")
+
+def lock(wait):
+    f = open(LOCK, "w")                      # not inherited by child processes
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise Fail("another backup or recovery holds the lock")
+            time.sleep(2)
+
+def main(argv):
+    os.umask(0o077)
+    for d in ("journal", "staging", "baseline"):
+        (STATE / d).mkdir(parents=True, exist_ok=True, mode=0o700)
+    action = argv[0] if argv else ""
+    if action == "check":                    # read-only for services
+        ok = True
+        for app in APPS:
+            try:
+                log(f"{app}: {state(app)}, {check_source(app)} bytes")
+            except Exception as e:
+                ok = False
+                log(f"{app}: PROBLEM {e}")
+        return 0 if ok and drive_ok() else 1
+    if action == "recover":
+        if "--stop-post" in argv and cmd("systemctl", "is-system-running",
+                                         check=False) == "stopping":
+            return 0                         # the boot unit will handle it
+        held = lock(600)
+        return 1 if recover_all() else 0
+    held = lock(0)
+    if action == "clear-journal" and len(argv) == 2 and argv[1] in APPS:
+        clear(argv[1])
+        return 0
+    if action == "accept-size" and len(argv) == 2 and argv[1] in APPS:
+        (STATE / "baseline" / f"{argv[1]}.json").unlink(missing_ok=True)
+        return 0
+    if action != "run":
+        log(__doc__)
+        return 2
+    failed = recover_all()
+    for app in APPS:
+        try:
+            backup(app)
+        except Exception as e:
+            log(f"{app}: FAILED {e}")
+            failed.append(app)
+    return 1 if failed else 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        log(f"FAILED: {e}")
+        sys.exit(1)

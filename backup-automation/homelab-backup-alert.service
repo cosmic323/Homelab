@@ -1,0 +1,8 @@
+[Unit]
+Description=Discord alert for a failed homelab backup
+
+[Service]
+Type=oneshot
+LoadCredential=webhook:/etc/homelab-backup/discord-webhook
+# The URL goes to curl on stdin, so it never appears in the process list.
+ExecStart=/bin/sh -c 'printf "url = \"%%s\"\n" "$$(cat "$$CREDENTIALS_DIRECTORY/webhook")" | curl --silent --fail --max-time 30 --retry 3 --config - -H "Content-Type: application/json" -d "{\"content\":\"Homelab backup or recovery FAILED. Check: journalctl -u homelab-backup -u homelab-backup-recover\"}" >/dev/null'
